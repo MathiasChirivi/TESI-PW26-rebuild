@@ -4,9 +4,10 @@ Ricostruzione per fasi verificabili del Project Work PW26: un agente basato su u
 modello linguistico che consulta e aggiorna il magazzino di una PMI tramite un
 server MCP collegato a un back-end SQLite, governato da un harness Python.
 
-> **Stato: Giorno 3 – back-end.** Il repository contiene lo schema SQLite, lo script
-> che genera i dati sintetici, il back-end del magazzino e i suoi test. Server MCP e
-> harness verranno aggiunti nelle fasi successive, man mano che vengono verificati.
+> **Stato: Giorno 4 – server MCP.** Il repository contiene lo schema SQLite, lo script
+> che genera i dati sintetici, il back-end del magazzino, il server MCP con i cinque
+> tool e i relativi test. L'harness verrà aggiunto nelle fasi successive, man mano che
+> viene verificato.
 
 ## Caso aziendale
 
@@ -57,6 +58,19 @@ Tre parti indipendenti:
 Il modello non accede mai direttamente ai dati: può solo chiedere all'harness di
 invocare un tool.
 
+## Installazione
+
+Serve Python 3.10 o superiore. Dalla radice del repository, crea un ambiente virtuale
+e installa le dipendenze. L'unica dipendenza diretta è l'SDK ufficiale MCP, `mcp==2.3.0`.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Con l'ambiente attivo, i comandi seguenti usano `python`.
+
 ## Base dati
 
 Lo schema è in `db/schema.sql`. Lo script `scripts/popola_db.py` crea il database e lo
@@ -104,15 +118,17 @@ sottoclassi di `ErroreMagazzino`.
 
 ## Test
 
-I test del back-end usano solo la libreria standard. Ognuno genera un database
-sintetico temporaneo con seme 42, che viene eliminato alla fine, quindi non serve
-creare prima `data/magazzino.db`. Dalla radice del repository:
+Ogni test genera un database sintetico temporaneo con seme 42, che viene eliminato
+alla fine, quindi non serve creare prima `data/magazzino.db`. Dalla radice del
+repository, con l'ambiente virtuale attivo:
 
 ```bash
-python3 -m unittest -v tests.test_backend
+python -m unittest -v tests.test_backend tests.test_server
 ```
 
-I 10 test controllano:
+Sono 14 test in tutto.
+
+I 10 test del back-end (`tests/test_backend.py`) controllano:
 - la coerenza fra giacenze e movimenti dei dati generati;
 - la ricerca degli articoli;
 - l'elenco degli articoli sotto scorta e i movimenti di un articolo;
@@ -121,9 +137,35 @@ I 10 test controllano:
 - la creazione degli ordini.
 
 Verificano anche che uno scarico oltre la giacenza e un ordine non valido lascino
-la base dati invariata.
+la base dati invariata. Usano solo la libreria standard e si possono eseguire anche
+senza dipendenze, con `python3 -m unittest -v tests.test_backend`.
 
-## I cinque tool
+I 4 test del server MCP (`tests/test_server.py`) controllano:
+- che il server esponga i cinque tool con schemi e annotazioni;
+- le chiamate di lettura e di scrittura;
+- che gli errori tornino come risultato con `isError`.
+
+Nei log di questi test compaiono righe come "Tool ... failed": sono gli errori
+provocati di proposito.
+
+## Server MCP e i cinque tool
+
+Il package `server_mcp/` registra le cinque operazioni del back-end come tool MCP e
+comunica su `stdio`. Il database si sceglie con la variabile d'ambiente
+`MAGAZZINO_DB`; se manca, il server usa `data/magazzino.db`. Per avviarlo:
+
+```bash
+python -m server_mcp
+```
+
+Ogni tool dichiara:
+- uno schema JSON di ingresso e uno di uscita, generati dalle annotazioni dei tipi;
+- l'annotazione `readOnlyHint`, vera per i tool di lettura e falsa per quelli di
+  scrittura;
+- una descrizione pensata per il modello.
+
+Se l'input non è valido o l'operazione non riesce, il tool restituisce un risultato
+con `isError` e un messaggio, senza modificare i dati.
 
 | Tool | Tipo | Parametri | Effetti sui dati |
 |---|---|---|---|
@@ -132,6 +174,19 @@ la base dati invariata.
 | `movimenti_articolo` | Lettura | `codice`, `data_da`, `data_a` (facoltative; predefinito ultimi 30 giorni) | Nessuno |
 | `registra_movimento` | Scrittura | `codice`, `tipo` (`carico`/`scarico`), `quantita` > 0, `riferimento` (facoltativo) | Inserisce un movimento e aggiorna la giacenza in un'unica transazione; uno scarico oltre la giacenza è rifiutato senza modifiche |
 | `crea_ordine_fornitore` | Scrittura | `id_fornitore`, `righe` (almeno una `{codice, quantita}`) | Crea un ordine in stato «creato»; tutti gli articoli devono avere quel fornitore come abituale |
+
+### Provare il server
+
+Lo script `scripts/prova_tool.py` avvia il server come processo separato su `stdio`,
+come farà l'harness. Elenca i tool e li invoca uno per uno, compresi alcuni casi di
+errore. Lavora su una copia temporanea di `data/magazzino.db`, che va generato prima
+e non viene modificato:
+
+```bash
+python scripts/popola_db.py --seme 42 --oggi 2026-11-24
+python scripts/prova_tool.py            # elenco dei tool e prove
+python scripts/prova_tool.py --schemi   # stampa anche gli schemi JSON completi
+```
 
 ## Regola di conferma per le scritture
 
@@ -174,7 +229,7 @@ in questa ricostruzione.
 | 1 | Perimetro e setup: repository, `.gitignore`, README | Completata |
 | 2 | Base dati: schema e popolamento sintetico con seme e data fissati | Completata |
 | 3 | Back-end e relativi test | Completata |
-| 4 | Server MCP con i cinque tool via `stdio` | Da fare |
+| 4 | Server MCP con i cinque tool via `stdio` | Completata |
 | 5 | Harness: ciclo agentico, client MCP, prompt, modelli, conferme, log | Da fare |
 | 6 | CLI ed entry point; prova con Ollama se disponibile | Da fare |
 | 7 | Runner e dieci scenari | Da fare |
