@@ -4,10 +4,11 @@ Ricostruzione per fasi verificabili del Project Work PW26: un agente basato su u
 modello linguistico che consulta e aggiorna il magazzino di una PMI tramite un
 server MCP collegato a un back-end SQLite, governato da un harness Python.
 
-> **Stato: Giorno 4 – server MCP.** Il repository contiene lo schema SQLite, lo script
+> **Stato: Giorno 5 – harness.** Il repository contiene lo schema SQLite, lo script
 > che genera i dati sintetici, il back-end del magazzino, il server MCP con i cinque
-> tool e i relativi test. L'harness verrà aggiunto nelle fasi successive, man mano che
-> viene verificato.
+> tool, l'harness con il ciclo agentico, le conferme e il log strutturato, e i relativi
+> test. L'interfaccia a riga di comando e le prove con un modello reale arriveranno
+> nella fase successiva.
 
 ## Caso aziendale
 
@@ -61,7 +62,8 @@ invocare un tool.
 ## Installazione
 
 Serve Python 3.10 o superiore. Dalla radice del repository, crea un ambiente virtuale
-e installa le dipendenze. L'unica dipendenza diretta è l'SDK ufficiale MCP, `mcp==2.3.0`.
+e installa le dipendenze. Le dipendenze dirette sono due: l'SDK ufficiale MCP
+(`mcp==2.3.0`) e `jsonschema>=4.20`, che l'harness usa per validare i parametri.
 
 ```bash
 python3 -m venv .venv
@@ -123,10 +125,10 @@ alla fine, quindi non serve creare prima `data/magazzino.db`. Dalla radice del
 repository, con l'ambiente virtuale attivo:
 
 ```bash
-python -m unittest -v tests.test_backend tests.test_server
+python -m unittest -v
 ```
 
-Sono 14 test in tutto.
+Sono 24 test in tutto: 10 del back-end, 4 del server MCP e 10 dell'harness.
 
 I 10 test del back-end (`tests/test_backend.py`) controllano:
 - la coerenza fra giacenze e movimenti dei dati generati;
@@ -145,14 +147,29 @@ I 4 test del server MCP (`tests/test_server.py`) controllano:
 - le chiamate di lettura e di scrittura;
 - che gli errori tornino come risultato con `isError`.
 
-Nei log di questi test compaiono righe come "Tool ... failed": sono gli errori
+I 10 test dell'harness (`tests/test_agente.py`) usano un modello finto, quindi non
+servono né Ollama né una connessione a internet. Controllano:
+- una lettura che si conclude con la risposta finale;
+- una scrittura confermata;
+- che una conferma negata non esegua la scrittura;
+- che un tool inesistente e i parametri non validi vengano fermati prima di chiamare
+  il server, senza chiedere conferma;
+- che l'errore di un tool torni al modello;
+- che il ciclo si fermi al limite di iterazioni, dopo troppi errori consecutivi e
+  quando il modello non risponde;
+- che il log strutturato contenga tutti i passi.
+
+Nell'output dei test compaiono righe come "Tool ... failed": sono gli errori
 provocati di proposito.
 
 ## Server MCP e i cinque tool
 
 Il package `server_mcp/` registra le cinque operazioni del back-end come tool MCP e
 comunica su `stdio`. Il database si sceglie con la variabile d'ambiente
-`MAGAZZINO_DB`; se manca, il server usa `data/magazzino.db`. Per avviarlo:
+`MAGAZZINO_DB`; se manca, il server usa `data/magazzino.db`. Il livello dei suoi log si
+imposta con `MAGAZZINO_LOG_LEVEL` e il valore predefinito è `INFO`. L'harness lo
+avvierà con `WARNING`, per non mescolare i log del server con l'interfaccia. Per
+avviarlo:
 
 ```bash
 python -m server_mcp
@@ -188,17 +205,71 @@ python scripts/prova_tool.py            # elenco dei tool e prove
 python scripts/prova_tool.py --schemi   # stampa anche gli schemi JSON completi
 ```
 
+## Harness e ciclo agentico
+
+Il package `harness/` collega un modello linguistico ai tool del server MCP. È
+composto da questi moduli:
+
+| Modulo | Contenuto |
+|---|---|
+| `agente.py` | La classe `Agente` con il ciclo agentico (`esegui_turno`). |
+| `client_mcp.py` | La sessione con il server MCP: elenco dei tool, schemi e invocazioni. Anche un server irraggiungibile diventa un esito di errore. |
+| `modelli.py` | L'astrazione dal fornitore: la classe astratta `ModelloLinguistico`, l'adattatore per Ollama, un modello finto per i test e `crea_modello("fornitore:modello")`. |
+| `prompt.py` | Le istruzioni di sistema date al modello. |
+| `log_strutturato.py` | Il log JSON Lines. |
+
+Per ogni richiesta dell'utente, l'agente ripete questi passi:
+1. invia al modello la conversazione e l'elenco dei tool;
+2. se il modello risponde senza chiamare tool, quella è la risposta finale;
+3. altrimenti esegue le chiamate richieste, con i controlli descritti nella sezione
+   successiva, e restituisce al modello il risultato o il messaggio d'errore;
+4. torna al punto 1.
+
+Gli errori non interrompono il programma: diventano messaggi per il modello, che può
+correggersi. Il ciclo si ferma per uno di quattro motivi, registrati nel log:
+
+| Motivo | Quando |
+|---|---|
+| `risposta_finale` | Il modello risponde senza chiamare tool. |
+| `limite_iterazioni` | È raggiunto il numero massimo di passi (`max_iterazioni`, predefinito 8). |
+| `troppi_errori_consecutivi` | 3 chiamate di fila falliscono. Il contatore si azzera dopo una chiamata riuscita. |
+| `errore_modello` | Il modello non è raggiungibile o risponde in modo inatteso. |
+
+Per ogni turno l'harness somma i token di ingresso e di uscita del modello.
+
+### Log JSONL
+
+Ogni sessione scrive in `logs/` un file `sessione_<data>_<ora>.jsonl`, con un evento
+JSON per riga. Ogni evento ha l'istante, l'identificativo della sessione, un numero
+progressivo `n`, il tipo e i dati del passo. I tipi di evento sono:
+- `richiesta_utente`;
+- `richiesta_modello` e `risposta_modello`, con i token consumati;
+- `invocazione_tool` e `risultato_tool`;
+- `richiesta_conferma` e `conferma`, con `approvata`;
+- `tool_non_disponibile` e `parametri_non_validi`;
+- `errore_modello`;
+- `fine_turno`, con il motivo dell'arresto, le iterazioni, le chiamate ai tool e i
+  token totali.
+
+La cartella `logs/` non si versiona (vedi `.gitignore`).
+
 ## Regola di conferma per le scritture
 
-Nessuna regola di sicurezza dipende dal modello: valgono qualunque modello sia collegato.
+Nessuna regola di sicurezza dipende dal modello: valgono qualunque modello sia
+collegato, perché sono implementate nel codice dell'harness e del back-end.
 
 - Prima di invocare un tool di scrittura l'harness chiede **conferma esplicita
   all'utente**; senza conferma l'operazione non viene eseguita e al modello torna
   «OPERAZIONE ANNULLATA».
 - Un tool è trattato come di scrittura se **non** dichiara `readOnlyHint`: nel dubbio
   si chiede conferma.
-- Ordine dei controlli: tool esistente → parametri validi → conferma → invocazione.
-  Non si chiede conferma per una chiamata che non potrebbe andare a buon fine.
+- Ordine dei controlli: tool esistente → parametri validi (validazione con lo schema
+  JSON del tool, tramite `jsonschema`) → conferma → invocazione. Non si chiede conferma
+  per una chiamata che non potrebbe andare a buon fine, e una chiamata non valida non
+  arriva mai al server.
+- Nel log la richiesta e la risposta dell'utente compaiono come eventi
+  `richiesta_conferma` e `conferma`. Con la conferma negata non c'è nessun evento
+  `invocazione_tool`.
 - Una conferma negata non conta come errore nel ciclo.
 - Ogni ordine a un fornitore richiede una propria conferma.
 
@@ -230,7 +301,7 @@ in questa ricostruzione.
 | 2 | Base dati: schema e popolamento sintetico con seme e data fissati | Completata |
 | 3 | Back-end e relativi test | Completata |
 | 4 | Server MCP con i cinque tool via `stdio` | Completata |
-| 5 | Harness: ciclo agentico, client MCP, prompt, modelli, conferme, log | Da fare |
+| 5 | Harness: ciclo agentico, client MCP, prompt, modelli, conferme, log | Completata |
 | 6 | CLI ed entry point; prova con Ollama se disponibile | Da fare |
 | 7 | Runner e dieci scenari | Da fare |
 | 8 | Adattatore Groq e collaudo completo | Da fare |
